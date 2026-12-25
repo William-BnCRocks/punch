@@ -14,7 +14,7 @@ Needs Zig 0.17.1 or newer.
 
 ## Install
 
-    zig fetch --save <url or path of punch>
+    zig fetch --save https://github.com/William-BnCRocks/punch/archive/refs/tags/v0.2.0.tar.gz
 
 ```zig
 // build.zig
@@ -194,8 +194,16 @@ test "mcp" {
 
 - `zig build test` - all tests, the quickstart, and the check below
 - `zig build check-wasm` - compile every module for `wasm32-freestanding`
+- `zig build audit` - the tests in Debug and ReleaseSafe, the freestanding checks,
+  and [a package that depends on punch](examples/consumer_smoke/src/main.zig)
+- `git config core.hooksPath .githooks` - check commits, and run the audit
+  before a push
 
 The supported types are listed at the top of each file in `src/`.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## License
 
