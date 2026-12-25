@@ -3,23 +3,26 @@
 //! A tool takes one struct. Its operations are a `union(enum)` with one field
 //! per operation, whose payload is `void` or a struct of arguments, so a call
 //! looks like `{"ops":[{"rename":{"from":"a","to":"b"}}]}`. That is also the
-//! form `std.json` reads and writes for such a union.
+//! form `punch.json` and `std.json` read and write for such a union.
 //!
 //! In `.full` mode the schema spells out the arguments of every operation. In
 //! `.compact` mode it lists only the names, with `propertyNames`, and the caller
 //! serves `describe` on demand for the arguments of one operation. Decoding is
 //! the same in both modes, so the shorter schema does not accept less strictly.
 //!
-//! A struct or union may declare `pub const descriptions = .{ .field = "..." }`.
+//! A struct or union may declare `pub const descriptions = .{ .field = "..." }`,
+//! or take them from its doc comments, see `docs.zig`.
 //! Supported types: `bool`, integers, floats, exhaustive enums, `[]const u8` as
 //! a string, slices, arrays, nested structs, unions, and optionals of these. As
 //! in `std.json`, only a field with a default may be left out, and an optional
-//! accepts `null`.
+//! accepts `null`. `punch.json` takes all that a schema allows, and also lets an
+//! optional without a default be left out.
 //!
 //! Everything is a string constant at run time. Types are expanded from an
 //! explicit stack, so nesting needs no recursion.
 
 const std = @import("std");
+const docs = @import("docs.zig");
 
 pub const MAX_TOOLS = 64;
 /// Operations in one union, and fields in one struct.
@@ -86,7 +89,7 @@ fn describeField(comptime Op: type, comptime name: []const u8) []const u8 {
         @setEvalBranchQuota(10_000_000);
         var out: Parts = .{};
         out.add("{\"name\":" ++ quote(name));
-        if (descriptionOf(Op, name)) |text| out.add(",\"description\":" ++ quote(text));
+        if (docs.descriptionOf(Op, name)) |text| out.add(",\"description\":" ++ quote(text));
         out.add(",\"schema\":");
         expand(&out, @FieldType(Op, name), .full);
         out.add("}");
@@ -178,7 +181,7 @@ fn expand(comptime out: *Parts, comptime Root: type, comptime mode: Mode) void {
             },
             .@"struct" => |info| {
                 if (info.is_tuple) @compileError("tuples are not supported: " ++ @typeName(T));
-                checkDescriptions(T, info.field_names);
+                docs.checkDescriptions(T, info.field_names);
                 var required: []const [:0]const u8 = &.{};
                 for (info.field_names, info.field_attrs) |name, attrs| {
                     if (attrs.@"comptime") @compileError("comptime fields are not supported: " ++ name);
@@ -190,7 +193,7 @@ fn expand(comptime out: *Parts, comptime Root: type, comptime mode: Mode) void {
             },
             .@"union" => {
                 const info = unionInfo(T);
-                checkDescriptions(T, info.field_names);
+                docs.checkDescriptions(T, info.field_names);
                 out.add(typeName("object", is_nullable) ++ ",\"minProperties\":1,\"maxProperties\":1" ++ note);
                 switch (mode) {
                     .compact => out.add(",\"propertyNames\":{\"enum\":" ++ nameList(info.field_names) ++ "}}"),
@@ -217,7 +220,7 @@ fn pushProperties(
     var i = names.len;
     while (i > 0) {
         i -= 1;
-        stack.push(.{ .value = .{ .T = types[i], .description = descriptionOf(T, names[i]) } });
+        stack.push(.{ .value = .{ .T = types[i], .description = docs.descriptionOf(T, names[i]) } });
         stack.push(.{ .text = (if (i == 0) ",\"properties\":{" else ",") ++ quote(names[i]) ++ ":" });
     }
 }
@@ -248,20 +251,6 @@ fn typeName(comptime name: []const u8, comptime is_nullable: bool) []const u8 {
 fn bounds(comptime T: type, comptime bits: u16) []const u8 {
     if (bits > 53) return if (std.math.minInt(T) == 0) ",\"minimum\":0" else "";
     return std.fmt.comptimePrint(",\"minimum\":{d},\"maximum\":{d}", .{ std.math.minInt(T), std.math.maxInt(T) });
-}
-
-fn descriptionOf(comptime T: type, comptime name: []const u8) ?[]const u8 {
-    if (!@hasDecl(T, "descriptions")) return null;
-    return if (@hasField(@TypeOf(T.descriptions), name)) @field(T.descriptions, name) else null;
-}
-
-/// A description of a member that was renamed or removed must not go unnoticed.
-fn checkDescriptions(comptime T: type, comptime names: []const [:0]const u8) void {
-    if (!@hasDecl(T, "descriptions")) return;
-    outer: for (@typeInfo(@TypeOf(T.descriptions)).@"struct".field_names) |described| {
-        for (names) |name| if (std.mem.eql(u8, name, described)) continue :outer;
-        @compileError(@typeName(T) ++ " describes a missing member: " ++ described);
-    }
 }
 
 fn nameList(comptime names: []const [:0]const u8) []const u8 {
@@ -297,6 +286,7 @@ fn quote(comptime text: []const u8) []const u8 {
 }
 
 const testing = std.testing;
+const json = @import("json.zig");
 
 /// Two tools of a code workspace server: one tries operations on a scratch
 /// copy, the other commits them.
@@ -631,6 +621,11 @@ test "the schema requires and accepts what std.json does for optional fields" {
         const decoded = std.json.parseFromSlice(T, testing.allocator, text, .{});
         if (decoded) |value| value.deinit() else |_| {}
         try testing.expectEqual(valid, if (decoded) |_| true else |_| false);
+        // `punch.json` rejects nested optionals at compile time.
+        if (T != Twice) {
+            var buffer: [64]u8 = undefined;
+            if (json.parse(T, text, &buffer)) |_| {} else |_| try testing.expect(!valid);
+        }
         for ([_][]const u8{ comptime schema(T, .full), comptime schema(T, .compact) }) |described| {
             const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, described, .{});
             defer parsed.deinit();
@@ -645,4 +640,39 @@ test "the schema requires and accepts what std.json does for optional fields" {
     try testing.expectEqualStrings(
         \\{"type":"object","properties":{"value":{"enum":["a","b",null]}},"required":["value"],"additionalProperties":false}
     , comptime schema(Choice, .full));
+}
+
+const DocumentedInput = struct {
+    /// Changes, in order
+    ops: []const Edit,
+    limits: ?struct { sizes: []const u16 } = null,
+
+    const Edit = union(enum) {
+        /// Rename a file
+        rename: struct { from: []const u8, to: []const u8 },
+        undo,
+
+        pub const descriptions = docs.docs(@embedFile("mcp.zig"), "DocumentedInput.Edit");
+    };
+};
+
+test "descriptions come from doc comments, and punch.json decodes a call" {
+    try testing.expectEqualStrings(
+        \\{"type":"object","properties":{"ops":{"type":"array","items":{"type":"object","minProperties":1,"maxProperties":1,
+    ++
+        \\"properties":{"rename":{"type":"object","description":"Rename a file","properties":{"from":{"type":"string"},"to":{"type":"string"}},
+    ++
+        \\"required":["from","to"],"additionalProperties":false},"undo":{"type":"object","additionalProperties":false}},"additionalProperties":false}},
+    ++
+        \\"limits":{"type":["object","null"],"properties":{"sizes":{"type":"array","items":{"type":"integer","minimum":0,"maximum":65535}}},
+    ++
+        \\"required":["sizes"],"additionalProperties":false}},"required":["ops"],"additionalProperties":false}
+    , comptime schema(DocumentedInput, .full));
+    var buffer: [256]u8 = undefined;
+    const input = try json.parse(DocumentedInput,
+        \\{"ops":[{"rename":{"from":"a","to":"b"}},{"undo":{}}],"limits":{"sizes":[1,2]}}
+    , &buffer);
+    try testing.expectEqualStrings("b", input.ops[0].rename.to);
+    try testing.expect(input.ops[1] == .undo);
+    try testing.expectEqual(2, input.limits.?.sizes[1]);
 }

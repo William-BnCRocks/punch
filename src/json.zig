@@ -1,26 +1,29 @@
-//! Bounded JSON encoding and decoding derived from a struct definition.
+//! Bounded JSON encoding and decoding derived from a type.
 //!
-//! Supported fields: `bool`, integers, `f32`, `f64`, exhaustive enums (as
-//! strings), `[]const u8` (as UTF-8 strings), fixed arrays of those types,
-//! nested structs, and optionals of all of the above. A fixed array, which
-//! includes `[N]u8`, is a JSON array of exactly N items. Structs may be packed
-//! and fields may have any alignment.
+//! Supported types: `bool`, integers, `f32`, `f64`, exhaustive enums (as
+//! strings), `[]const u8` (as a UTF-8 string), slices `[]const T`, fixed
+//! arrays, structs, tagged unions, and optionals of all of the above. A fixed
+//! array, which includes `[N]u8`, is a JSON array of exactly N items. A tagged
+//! union is an object with one field, `{"rename":{"to":"b"}}`, and a member
+//! without a payload has an empty object. Structs may be packed and fields may
+//! have any alignment.
 //!
-//! The struct is flattened at compile time into a preorder list of fields.
-//! Encoding is one pass over that list, and decoding keeps an explicit stack
-//! of open objects, so nested structs need no recursion.
+//! The code follows the nesting of the type, which `MAX_DEPTH` bounds at
+//! compile time, so input cannot make it recurse any deeper.
 
 const std = @import("std");
+const Storage = @import("storage.zig").Storage;
 const Writer = std.Io.Writer;
 
-/// Fields in one definition, including the fields of nested structs.
+/// Fields in one struct or union.
 pub const MAX_FIELDS = 128;
 /// Bytes in one string value, after escapes are decoded.
 pub const MAX_STRING_BYTES = 4096;
 /// Bytes in one object key or enum tag, after escapes are decoded.
 pub const MAX_NAME_BYTES = 128;
-/// Nested objects, including the outermost one.
-pub const MAX_DEPTH = 8;
+/// Nested objects and arrays, including the outermost one.
+pub const MAX_DEPTH = 16;
+/// Items in one fixed array. A slice is bounded by the buffer it goes to.
 pub const MAX_ARRAY_ITEMS = 1024;
 pub const MAX_INPUT_BYTES = 1024 * 1024;
 
@@ -30,6 +33,8 @@ pub const StringifyError = error{
     InvalidUtf8,
     NonFiniteNumber,
 };
+
+pub const WriteError = Writer.Error || error{ StringTooLong, InvalidUtf8, NonFiniteNumber };
 
 pub const ParseError = error{
     InputTooLong,
@@ -53,265 +58,84 @@ pub const ParseError = error{
 /// Encodes `value` into `out` and returns the written part.
 pub fn stringify(comptime T: type, value: T, out: []u8) StringifyError![]const u8 {
     var writer: Writer = .fixed(out);
-    writeObject(T, &value, &writer) catch |err| return switch (err) {
+    write(T, value, &writer) catch |err| return switch (err) {
         error.WriteFailed => error.NoSpaceLeft,
         else => |other| other,
     };
     return writer.buffered();
 }
 
-/// Decodes one JSON object. Decoded strings are stored in `string_buffer`, so
+/// Encodes `value` into a writer.
+pub fn write(comptime T: type, value: T, writer: *Writer) WriteError!void {
+    comptime requireValue(T, 0);
+    return writeValue(T, value, writer);
+}
+
+/// Decodes one JSON document. Strings and slices are stored in `buffer`, so
 /// the result does not refer to `input`. A field may be absent only when it
 /// has a default or is optional.
-pub fn parse(comptime T: type, input: []const u8, string_buffer: []u8) ParseError!T {
-    const schema = Schema(T);
+pub fn parse(comptime T: type, input: []const u8, buffer: []u8) ParseError!T {
+    var storage: Storage = .{ .buffer = buffer };
+    return parseStored(T, input, &storage);
+}
+
+/// `parse` for the other modules, which store more in the same buffer.
+pub fn parseStored(comptime T: type, input: []const u8, storage: *Storage) ParseError!T {
+    comptime requireValue(T, 0);
     if (input.len > MAX_INPUT_BYTES) return error.InputTooLong;
-
-    var result: T = undefined;
-    var seen: [MAX_FIELDS]bool = @splat(false);
-    var objects: [MAX_DEPTH]usize = undefined;
-    objects[0] = ROOT;
-    var depth: usize = 1;
-    var strings: StringStore = .{ .buffer = string_buffer };
     var cursor: Cursor = .{ .input = input };
-    var state: enum { first_key, key, separator } = .first_key;
-
-    try cursor.expect('{');
-    while (depth > 0) {
-        const object = objects[depth - 1];
-        const token = try cursor.peekToken();
-        if (token == '}' and state != .key) {
-            cursor.index += 1;
-            try fillAbsentFields(T, &result, object, &seen);
-            depth -= 1;
-            state = .separator;
-            continue;
-        }
-        if (state == .separator) {
-            try cursor.expect(',');
-            state = .key;
-            continue;
-        }
-
-        var name_buffer: [MAX_NAME_BYTES]u8 = undefined;
-        if (token != '"') return error.UnexpectedToken;
-        const name = cursor.string(&name_buffer, MAX_NAME_BYTES) catch |err| return switch (err) {
-            error.StringTooLong => error.UnknownField,
-            else => |other| other,
-        };
-        const field_index = schema.find(object, name) orelse return error.UnknownField;
-        if (seen[field_index]) return error.DuplicateField;
-        seen[field_index] = true;
-        try cursor.expect(':');
-
-        state = .separator;
-        inline for (0..schema.nodes.len) |i| {
-            if (i == field_index) {
-                const opened = try readField(T, i, &result, &cursor, &strings);
-                if (opened) {
-                    objects[depth] = i;
-                    depth += 1;
-                    state = .first_key;
-                }
-            }
-        }
-    }
+    const result = try readValue(T, &cursor, storage);
     cursor.skipWhitespace();
     if (cursor.index != input.len) return error.TrailingData;
     return result;
 }
 
-const ROOT = std.math.maxInt(usize);
-
-const Kind = enum { scalar, array, object };
-
-const Node = struct {
-    name: [:0]const u8,
-    Field: type,
-    /// `Field` without its optional wrapper.
-    Value: type,
-    kind: Kind,
-    attrs: std.lang.Type.Struct.FieldAttributes,
-    /// Index of the enclosing object, or `ROOT`.
-    parent: usize,
-    /// Number of objects that enclose this field.
-    depth: usize,
-    /// Index after the last field nested in this one.
-    end: usize,
-};
-
-fn Schema(comptime T: type) type {
-    return struct {
-        const flat = flatten(T);
-        const nodes: [flat.count]Node = flat.nodes[0..flat.count].*;
-
-        fn find(object: usize, name: []const u8) ?usize {
-            inline for (nodes, 0..) |node, i| {
-                if (node.parent == object and std.mem.eql(u8, node.name, name)) return i;
-            }
-            return null;
-        }
-
-        /// Points to a field of `root`, a pointer to `T`. The result keeps the
-        /// constness, alignment, and bit offset that the field really has.
-        /// Every optional object that encloses the field must be non-null.
-        fn fieldPointer(
-            comptime index: usize,
-            root: anytype,
-        ) FieldPointer(index, @TypeOf(root)) {
-            const path = comptime pathTo(index);
-            const Steps = StepPointers(index, @TypeOf(root));
-            // Each step has its own pointer type, so no cast is needed.
-            var steps: @Tuple(&Steps) = undefined;
-            steps[0] = root;
-            inline for (path, 0..) |step, i| {
-                steps[i + 1] = memberPointer(presentPointer(steps[i]), nodes[step].name);
-            }
-            return steps[path.len];
-        }
-
-        fn FieldPointer(comptime index: usize, comptime Root: type) type {
-            return StepPointers(index, Root)[nodes[index].depth];
-        }
-
-        /// Pointer types from `Root` down to the field, both included.
-        fn StepPointers(comptime index: usize, comptime Root: type) [nodes[index].depth + 1]type {
-            var types: [nodes[index].depth + 1]type = undefined;
-            types[0] = Root;
-            for (pathTo(index), 0..) |step, i| {
-                const Parent = PresentPointer(types[i]);
-                types[i + 1] = @TypeOf(memberPointer(@as(Parent, undefined), nodes[step].name));
-            }
-            return types;
-        }
-
-        fn pathTo(comptime index: usize) [nodes[index].depth]usize {
-            var path: [nodes[index].depth]usize = undefined;
-            var current = index;
-            var remaining = path.len;
-            while (remaining > 0) {
-                remaining -= 1;
-                path[remaining] = current;
-                current = nodes[current].parent;
-            }
-            return path;
-        }
-    };
-}
-
-fn memberPointer(object: anytype, comptime name: []const u8) @TypeOf(&@field(object, name)) {
-    return &@field(object, name);
-}
-
-fn payloadPointer(optional: anytype) @TypeOf(&optional.*.?) {
-    return &optional.*.?;
-}
-
-/// Removes the optional wrapper from a pointer to a non-null value.
-fn presentPointer(pointer: anytype) PresentPointer(@TypeOf(pointer)) {
-    const is_optional = comptime isOptional(@typeInfo(@TypeOf(pointer)).pointer.child);
-    return if (is_optional) payloadPointer(pointer) else pointer;
-}
-
-fn PresentPointer(comptime Pointer: type) type {
-    if (!isOptional(@typeInfo(Pointer).pointer.child)) return Pointer;
-    return @TypeOf(payloadPointer(@as(Pointer, undefined)));
-}
-
-fn isOptional(comptime Value: type) bool {
-    return @typeInfo(Value) == .optional;
-}
-
-const Flat = struct { nodes: [MAX_FIELDS]Node, count: usize };
-
-fn flatten(comptime T: type) Flat {
+fn requireValue(comptime T: type, comptime depth: usize) void {
     @setEvalBranchQuota(1_000_000);
-    const Frame = struct { Object: type, node: usize, next: usize };
-    var flat: Flat = .{ .nodes = undefined, .count = 0 };
-    var frames: [MAX_DEPTH]Frame = undefined;
-    requireObject(T);
-    frames[0] = .{ .Object = T, .node = ROOT, .next = 0 };
-    var depth: usize = 1;
-    while (depth > 0) {
-        const frame = frames[depth - 1];
-        const info = @typeInfo(frame.Object).@"struct";
-        if (frame.next == info.field_names.len) {
-            if (frame.node != ROOT) flat.nodes[frame.node].end = flat.count;
-            depth -= 1;
-            continue;
-        }
-        frames[depth - 1].next += 1;
-
-        if (flat.count == MAX_FIELDS) @compileError("JSON fields exceed MAX_FIELDS: " ++ @typeName(T));
-        const name = info.field_names[frame.next];
-        const Field = info.field_types[frame.next];
-        const attrs = info.field_attrs[frame.next];
-        const Value = switch (@typeInfo(Field)) {
-            .optional => |optional| optional.child,
-            else => Field,
-        };
-        requireName(name);
-        if (attrs.@"comptime") @compileError("comptime fields are not supported: " ++ name);
-        const kind = kindOf(Value);
-        flat.nodes[flat.count] = .{
-            .name = name,
-            .Field = Field,
-            .Value = Value,
-            .kind = kind,
-            .attrs = attrs,
-            .parent = frame.node,
-            .depth = depth,
-            .end = flat.count + 1,
-        };
-        if (kind == .object) {
-            if (depth == MAX_DEPTH) @compileError("JSON nesting exceeds MAX_DEPTH: " ++ @typeName(T));
-            requireObject(Value);
-            frames[depth] = .{ .Object = Value, .node = flat.count, .next = 0 };
-            depth += 1;
-        }
-        flat.count += 1;
-    }
-    return flat;
-}
-
-fn kindOf(comptime Value: type) Kind {
-    switch (@typeInfo(Value)) {
-        .@"struct" => return .object,
+    if (depth > MAX_DEPTH) @compileError("JSON nesting exceeds MAX_DEPTH; is a type recursive? " ++ @typeName(T));
+    switch (@typeInfo(T)) {
+        .bool, .int => {},
+        .float => if (T != f32 and T != f64) unsupported(T),
+        .@"enum" => |info| {
+            if (info.mode != .exhaustive) unsupported(T);
+            for (info.field_names) |name| requireName(name);
+        },
+        .optional => |optional| {
+            if (@typeInfo(optional.child) == .optional) unsupported(T);
+            requireValue(optional.child, depth);
+        },
         .array => |array| {
-            if (array.len > MAX_ARRAY_ITEMS) {
-                @compileError("JSON array exceeds MAX_ARRAY_ITEMS: " ++ @typeName(Value));
+            if (array.len > MAX_ARRAY_ITEMS) @compileError("JSON array exceeds MAX_ARRAY_ITEMS: " ++ @typeName(T));
+            requireValue(array.child, depth + 1);
+        },
+        .pointer => |pointer| if (T != []const u8) {
+            if (pointer.size != .slice or T != []const pointer.child) unsupported(T);
+            requireValue(pointer.child, depth + 1);
+        },
+        .@"struct" => |info| {
+            if (info.is_tuple) unsupported(T);
+            requireFields(T, info.field_names);
+            for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                if (attrs.@"comptime") @compileError("comptime fields are not supported: " ++ name);
+                requireValue(Field, depth + 1);
             }
-            requireScalar(array.child);
-            return .array;
         },
-        else => {
-            requireScalar(Value);
-            return .scalar;
+        .@"union" => |info| {
+            if (info.tag_type == null) unsupported(T);
+            requireFields(T, info.field_names);
+            for (info.field_types) |Member| if (Member != void) requireValue(Member, depth + 1);
         },
+        else => unsupported(T),
     }
 }
 
-fn requireObject(comptime Object: type) void {
-    const supported = switch (@typeInfo(Object)) {
-        .@"struct" => |info| !info.is_tuple,
-        else => false,
-    };
-    if (!supported) {
-        @compileError("JSON objects must be structs with named fields: " ++ @typeName(Object));
-    }
+fn unsupported(comptime T: type) noreturn {
+    @compileError("unsupported JSON type: " ++ @typeName(T));
 }
 
-fn requireScalar(comptime Value: type) void {
-    const supported = switch (@typeInfo(Value)) {
-        .bool, .int => true,
-        .float => Value == f32 or Value == f64,
-        .@"enum" => |info| info.mode == .exhaustive,
-        else => Value == []const u8,
-    };
-    if (!supported) @compileError("unsupported JSON type: " ++ @typeName(Value));
-    if (@typeInfo(Value) == .@"enum") {
-        for (@typeInfo(Value).@"enum".field_names) |name| requireName(name);
-    }
+fn requireFields(comptime T: type, comptime names: []const [:0]const u8) void {
+    if (names.len > MAX_FIELDS) @compileError("JSON fields exceed MAX_FIELDS: " ++ @typeName(T));
+    for (names) |name| requireName(name);
 }
 
 fn requireName(comptime name: []const u8) void {
@@ -323,67 +147,52 @@ fn requireName(comptime name: []const u8) void {
     }
 }
 
-const WriteError = Writer.Error || error{ StringTooLong, InvalidUtf8, NonFiniteNumber };
-
-fn writeObject(comptime T: type, value: *const T, writer: *Writer) WriteError!void {
-    const schema = Schema(T);
-    var open: usize = 1;
-    var needs_comma = false;
-    // Fields before this index belong to a null object and are not written.
-    var skip_until: usize = 0;
-
-    try writer.writeByte('{');
-    inline for (schema.nodes, 0..) |node, i| {
-        if (i >= skip_until) {
-            while (open > node.depth) : (open -= 1) {
-                try writer.writeByte('}');
-                needs_comma = true;
-            }
-            if (needs_comma) try writer.writeByte(',');
-            needs_comma = true;
-            try writer.writeAll("\"" ++ node.name ++ "\":");
-
-            const field = schema.fieldPointer(i, value);
-            const is_present = if (comptime isOptional(node.Field)) field.* != null else true;
-            if (is_present) {
-                const present = presentPointer(field);
-                switch (node.kind) {
-                    .scalar => try writeScalar(node.Value, present.*, writer),
-                    .array => {
-                        try writer.writeByte('[');
-                        for (present, 0..) |item, item_index| {
-                            if (item_index > 0) try writer.writeByte(',');
-                            try writeScalar(@TypeOf(item), item, writer);
-                        }
-                        try writer.writeByte(']');
-                    },
-                    .object => {
-                        try writer.writeByte('{');
-                        open += 1;
-                        needs_comma = false;
-                    },
-                }
-            } else {
-                try writer.writeAll("null");
-                skip_until = node.end;
-            }
-        }
-    }
-    while (open > 0) : (open -= 1) try writer.writeByte('}');
-}
-
-fn writeScalar(comptime Value: type, value: Value, writer: *Writer) WriteError!void {
-    switch (@typeInfo(Value)) {
+// Names and tags never need escaping, see `requireName`.
+fn writeValue(comptime T: type, value: T, writer: *Writer) WriteError!void {
+    switch (@typeInfo(T)) {
+        .void => try writer.writeAll("{}"),
         .bool => try writer.writeAll(if (value) "true" else "false"),
         .int => try writer.print("{d}", .{value}),
         .float => {
             if (!std.math.isFinite(value)) return error.NonFiniteNumber;
             try writer.print("{e}", .{value});
         },
-        // Tag names never need escaping, see `requireName`.
         .@"enum" => try writer.print("\"{s}\"", .{@tagName(value)}),
-        else => try writeString(value, writer),
+        .optional => |optional| {
+            if (value) |payload| return writeValue(optional.child, payload, writer);
+            try writer.writeAll("null");
+        },
+        .array => |array| try writeItems(array.child, &value, writer),
+        .pointer => |pointer| {
+            if (T == []const u8) return writeString(value, writer);
+            try writeItems(pointer.child, value, writer);
+        },
+        .@"struct" => |info| {
+            try writer.writeByte('{');
+            inline for (info.field_names, info.field_types, 0..) |name, Field, i| {
+                try writer.writeAll(comptime (if (i == 0) "\"" else ",\"") ++ name ++ "\":");
+                try writeValue(Field, @field(value, name), writer);
+            }
+            try writer.writeByte('}');
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, tag| {
+                try writer.writeAll(comptime "{\"" ++ @tagName(tag) ++ "\":");
+                try writeValue(@TypeOf(payload), payload, writer);
+                try writer.writeByte('}');
+            },
+        },
+        else => comptime unreachable,
     }
+}
+
+fn writeItems(comptime Item: type, items: []const Item, writer: *Writer) WriteError!void {
+    try writer.writeByte('[');
+    for (items, 0..) |item, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeValue(Item, item, writer);
+    }
+    try writer.writeByte(']');
 }
 
 fn writeString(text: []const u8, writer: *Writer) WriteError!void {
@@ -402,60 +211,10 @@ fn writeString(text: []const u8, writer: *Writer) WriteError!void {
     try writer.writeByte('"');
 }
 
-/// Reads the value of one field. Returns true when the value is an object
-/// that was only opened, so that its fields come next.
-fn readField(
-    comptime T: type,
-    comptime index: usize,
-    result: *T,
-    cursor: *Cursor,
-    strings: *StringStore,
-) ParseError!bool {
-    const node = Schema(T).nodes[index];
-    const field = Schema(T).fieldPointer(index, result);
+fn readValue(comptime T: type, cursor: *Cursor, storage: *Storage) ParseError!T {
     const token = try cursor.peekToken();
-    if (node.Field != node.Value) {
-        if (token == 'n') {
-            try cursor.literal("null");
-            field.* = null;
-            return false;
-        }
-    }
-    switch (node.kind) {
-        .scalar => field.* = try readScalar(node.Value, cursor, strings),
-        .array => {
-            const Item = @typeInfo(node.Value).array.child;
-            if (token != '[') return error.TypeMismatch;
-            cursor.index += 1;
-            var items: node.Value = undefined;
-            for (&items, 0..) |*item, item_index| {
-                if (try cursor.peekToken() == ']') return error.ArrayLengthMismatch;
-                if (item_index > 0) try cursor.expect(',');
-                item.* = try readScalar(Item, cursor, strings);
-            }
-            switch (try cursor.peekToken()) {
-                ']' => cursor.index += 1,
-                ',' => return error.ArrayLengthMismatch,
-                else => return if (items.len == 0) error.ArrayLengthMismatch else error.UnexpectedToken,
-            }
-            field.* = items;
-        },
-        .object => {
-            if (token != '{') return error.TypeMismatch;
-            cursor.index += 1;
-            // Makes an optional object non-null before its fields are stored.
-            var blank: node.Value = undefined;
-            _ = &blank;
-            field.* = blank;
-            return true;
-        },
-    }
-    return false;
-}
-
-fn readScalar(comptime Value: type, cursor: *Cursor, strings: *StringStore) ParseError!Value {
-    const token = try cursor.peekToken();
-    switch (@typeInfo(Value)) {
+    switch (@typeInfo(T)) {
+        .void => _ = try readObject(struct {}, cursor, storage),
         .bool => switch (token) {
             't' => {
                 try cursor.literal("true");
@@ -471,16 +230,14 @@ fn readScalar(comptime Value: type, cursor: *Cursor, strings: *StringStore) Pars
             if (token != '-' and !std.ascii.isDigit(token)) return error.TypeMismatch;
             const text = try cursor.number();
             if (std.mem.findAny(u8, text, ".eE") != null) return error.TypeMismatch;
-            return std.fmt.parseInt(Value, text, 10) catch |err| switch (err) {
+            return std.fmt.parseInt(T, text, 10) catch |err| switch (err) {
                 error.Overflow => error.Overflow,
                 error.InvalidCharacter => error.InvalidNumber,
             };
         },
         .float => {
             if (token != '-' and !std.ascii.isDigit(token)) return error.TypeMismatch;
-            const value = std.fmt.parseFloat(Value, try cursor.number()) catch {
-                return error.InvalidNumber;
-            };
+            const value = std.fmt.parseFloat(T, try cursor.number()) catch return error.InvalidNumber;
             return if (std.math.isFinite(value)) value else error.Overflow;
         },
         .@"enum" => {
@@ -490,42 +247,98 @@ fn readScalar(comptime Value: type, cursor: *Cursor, strings: *StringStore) Pars
                 error.StringTooLong => error.InvalidEnumTag,
                 else => |other| other,
             };
-            return std.meta.stringToEnum(Value, name) orelse error.InvalidEnumTag;
+            return std.meta.stringToEnum(T, name) orelse error.InvalidEnumTag;
         },
-        else => {
-            if (token != '"') return error.TypeMismatch;
-            const text = try cursor.string(strings.buffer[strings.used..], MAX_STRING_BYTES);
-            strings.used += text.len;
-            return text;
+        .optional => |optional| {
+            if (token != 'n') return try readValue(optional.child, cursor, storage);
+            try cursor.literal("null");
+            return null;
         },
+        .array => |array| {
+            if (token != '[') return error.TypeMismatch;
+            cursor.index += 1;
+            var result: T = undefined;
+            try readItems(array.child, &result, cursor, storage);
+            return result;
+        },
+        .pointer => |pointer| {
+            if (T == []const u8) {
+                if (token != '"') return error.TypeMismatch;
+                const text = try cursor.string(storage.free(), MAX_STRING_BYTES);
+                storage.used += text.len;
+                return text;
+            }
+            if (token != '[') return error.TypeMismatch;
+            cursor.index += 1;
+            const items = try storage.items(pointer.child, try cursor.countItems());
+            try readItems(pointer.child, items, cursor, storage);
+            return items;
+        },
+        .@"struct" => return readObject(T, cursor, storage),
+        .@"union" => return readUnion(T, cursor, storage),
+        else => comptime unreachable,
     }
 }
 
-fn fillAbsentFields(
-    comptime T: type,
-    result: *T,
-    object: usize,
-    seen: *const [MAX_FIELDS]bool,
-) ParseError!void {
-    const schema = Schema(T);
-    inline for (schema.nodes, 0..) |node, i| {
-        if (node.parent == object and !seen[i]) {
-            const field = schema.fieldPointer(i, result);
-            if (comptime node.attrs.defaultValue(node.Field)) |default| {
-                field.* = default;
-            } else if (node.Field != node.Value) {
-                field.* = null;
+/// Reads the rest of an array, which must have exactly `items.len` items.
+fn readItems(comptime Item: type, items: []Item, cursor: *Cursor, storage: *Storage) ParseError!void {
+    var count: usize = 0;
+    while (try cursor.hasNext(']', count == 0)) : (count += 1) {
+        if (count == items.len) return error.ArrayLengthMismatch;
+        items[count] = try readValue(Item, cursor, storage);
+    }
+    if (count != items.len) return error.ArrayLengthMismatch;
+}
+
+fn readObject(comptime T: type, cursor: *Cursor, storage: *Storage) ParseError!T {
+    const info = @typeInfo(T).@"struct";
+    if (try cursor.peekToken() != '{') return error.TypeMismatch;
+    cursor.index += 1;
+
+    var result: T = undefined;
+    var seen: [info.field_names.len]bool = @splat(false);
+    var is_first = true;
+    while (try cursor.hasNext('}', is_first)) : (is_first = false) {
+        const index = try cursor.key(info.field_names);
+        inline for (info.field_names, info.field_types, 0..) |name, Field, i| {
+            if (i == index) {
+                if (seen[i]) return error.DuplicateField;
+                seen[i] = true;
+                try cursor.expect(':');
+                @field(result, name) = try readValue(Field, cursor, storage);
+            }
+        }
+    }
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, Field, attrs, i| {
+        if (!seen[i]) {
+            if (comptime attrs.defaultValue(Field)) |default| {
+                @field(result, name) = default;
+            } else if (@typeInfo(Field) == .optional) {
+                @field(result, name) = null;
             } else {
                 return error.MissingField;
             }
         }
     }
+    return result;
 }
 
-const StringStore = struct {
-    buffer: []u8,
-    used: usize = 0,
-};
+fn readUnion(comptime T: type, cursor: *Cursor, storage: *Storage) ParseError!T {
+    const info = @typeInfo(T).@"union";
+    if (try cursor.peekToken() != '{') return error.TypeMismatch;
+    cursor.index += 1;
+    if (!try cursor.hasNext('}', true)) return error.MissingField;
+    const index = try cursor.key(info.field_names);
+    try cursor.expect(':');
+    inline for (info.field_names, info.field_types, 0..) |name, Member, i| {
+        if (i == index) {
+            const payload = try readValue(Member, cursor, storage);
+            try cursor.expect('}');
+            return @unionInit(T, name, payload);
+        }
+    }
+    unreachable;
+}
 
 const Cursor = struct {
     input: []const u8,
@@ -556,6 +369,55 @@ const Cursor = struct {
     fn expect(self: *Cursor, byte: u8) error{ UnexpectedEnd, UnexpectedToken }!void {
         if (try self.peekToken() != byte) return error.UnexpectedToken;
         self.index += 1;
+    }
+
+    /// Whether another item follows in the open array or object. Consumes the
+    /// comma before it, or else the closing bracket.
+    fn hasNext(self: *Cursor, close: u8, is_first: bool) error{ UnexpectedEnd, UnexpectedToken }!bool {
+        if (try self.peekToken() == close) {
+            self.index += 1;
+            return false;
+        }
+        if (is_first) return true;
+        try self.expect(',');
+        return if (try self.peekToken() == close) error.UnexpectedToken else true;
+    }
+
+    /// Reads an object key and returns its index in `names`.
+    fn key(self: *Cursor, comptime names: []const [:0]const u8) ParseError!usize {
+        if (try self.peekToken() != '"') return error.UnexpectedToken;
+        var buffer: [MAX_NAME_BYTES]u8 = undefined;
+        const text = self.string(&buffer, MAX_NAME_BYTES) catch |err| return switch (err) {
+            error.StringTooLong => error.UnknownField,
+            else => |other| other,
+        };
+        inline for (names, 0..) |name, i| {
+            if (std.mem.eql(u8, name, text)) return i;
+        }
+        return error.UnknownField;
+    }
+
+    /// Counts the items of the array whose opening bracket was just consumed.
+    /// For a malformed array the count may be wrong, and reading it fails.
+    fn countItems(self: *const Cursor) error{UnexpectedEnd}!usize {
+        var ahead = self.*;
+        var commas: usize = 0;
+        var depth: usize = 0;
+        if (try ahead.peekToken() == ']') return 0;
+        while (true) switch (try ahead.next()) {
+            '"' => while (true) switch (try ahead.next()) {
+                '"' => break,
+                '\\' => _ = try ahead.next(),
+                else => {},
+            },
+            '[', '{' => depth += 1,
+            ']', '}' => {
+                if (depth == 0) return commas + 1;
+                depth -= 1;
+            },
+            ',' => commas += @intFromBool(depth == 0),
+            else => {},
+        };
     }
 
     fn literal(self: *Cursor, text: []const u8) error{ UnexpectedEnd, UnexpectedToken }!void {
@@ -772,7 +634,7 @@ test "json: parse rejects structural errors" {
     const long_name: [MAX_NAME_BYTES + 1]u8 = @splat('k');
     const cases = [_]Case{
         .{ .input = "", .expected = error.UnexpectedEnd },
-        .{ .input = "[]", .expected = error.UnexpectedToken },
+        .{ .input = "[]", .expected = error.TypeMismatch },
         .{ .input = "{", .expected = error.UnexpectedEnd },
         .{ .input = "{}", .expected = error.MissingField },
         .{ .input = "{\"count\":1", .expected = error.UnexpectedEnd },
@@ -820,7 +682,7 @@ test "json: parse rejects invalid nested, enum, array, bool, and float values" {
         .{ .input = "{\"pair\":[1]}", .expected = error.ArrayLengthMismatch },
         .{ .input = "{\"pair\":[1,2,3]}", .expected = error.ArrayLengthMismatch },
         .{ .input = "{\"pair\":[1 2]}", .expected = error.UnexpectedToken },
-        .{ .input = "{\"pair\":[1,]}", .expected = error.TypeMismatch },
+        .{ .input = "{\"pair\":[1,]}", .expected = error.UnexpectedToken },
         .{ .input = "{\"none\":[1]}", .expected = error.ArrayLengthMismatch },
         .{ .input = "{\"flag\":tru}", .expected = error.UnexpectedToken },
         .{ .input = "{\"flag\":1}", .expected = error.TypeMismatch },
@@ -1002,4 +864,146 @@ test "json: packed structs" {
     try testing.expectEqual(with_default, reordered);
     try testing.expectError(error.Overflow, parse(Low, "{\"bit\":true,\"delta\":16}", &.{}));
     try testing.expectError(error.MissingField, parse(Low, "{\"bit\":true}", &.{}));
+}
+
+const Tag = struct { name: []const u8, weight: ?f32 = null };
+
+const Tree = struct {
+    names: []const []const u8,
+    tags: []const Tag = &.{},
+    sizes: ?[]const u16 = null,
+    colors: []const ?Color = &.{},
+    grid: []const []const i8 = &.{},
+    corners: [2]Inner = @splat(.{ .x = 0 }),
+    matrix: [2][2]bool = @splat(@splat(false)),
+};
+
+test "json: slices and arrays of every kind survive a round trip" {
+    const value: Tree = .{
+        .names = &.{ "a", "", "c\"]" },
+        .tags = &.{ .{ .name = "x", .weight = 1.5 }, .{ .name = "[{,}]" } },
+        .sizes = &.{ 1, 65535 },
+        .colors = &.{ .green, null, .red },
+        .grid = &.{ &.{}, &.{-1}, &.{ 2, 3 } },
+        .corners = .{ .{ .x = 1, .label = "p" }, .{ .x = 2 } },
+        .matrix = .{ .{ true, false }, .{ false, true } },
+    };
+    const expected = "{\"names\":[\"a\",\"\",\"c\\\"]\"],\"tags\":[{\"name\":\"x\",\"weight\":1.5e0}," ++
+        "{\"name\":\"[{,}]\",\"weight\":null}],\"sizes\":[1,65535],\"colors\":[\"green\",null,\"red\"]," ++
+        "\"grid\":[[],[-1],[2,3]],\"corners\":[{\"x\":1,\"label\":\"p\"},{\"x\":2,\"label\":null}]," ++
+        "\"matrix\":[[true,false],[false,true]]}";
+    var out: [512]u8 = undefined;
+    const text = try stringify(Tree, value, &out);
+    try testing.expectEqualStrings(expected, text);
+
+    // Every buffer size either fails cleanly or is enough, at any alignment.
+    var buffer: [512]u8 = undefined;
+    var fits: usize = 0;
+    for (0..buffer.len) |size| {
+        if (parse(Tree, text, buffer[size % 8 ..][0..size -| 8])) |parsed| {
+            fits += 1;
+            try testing.expectEqualDeep(value, parsed);
+        } else |err| try testing.expectEqual(error.NoSpaceLeft, err);
+    }
+    try testing.expect(fits > 0);
+}
+
+test "json: empty and absent slices" {
+    var buffer: [64]u8 = undefined;
+    const empty = try parse(Tree, "{\"names\":[ ],\"sizes\":[]}", &.{});
+    try testing.expectEqual(0, empty.names.len);
+    try testing.expectEqual(0, empty.sizes.?.len);
+    try testing.expectEqual(null, (try parse(Tree, "{\"names\":[]}", &.{})).sizes);
+    try testing.expectEqual(null, (try parse(Tree, "{\"names\":[],\"sizes\":null}", &.{})).sizes);
+
+    const Case = struct { input: []const u8, expected: ParseError };
+    for ([_]Case{
+        .{ .input = "{}", .expected = error.MissingField },
+        .{ .input = "{\"names\":null}", .expected = error.TypeMismatch },
+        .{ .input = "{\"names\":\"a\"}", .expected = error.TypeMismatch },
+        .{ .input = "{\"names\":{}}", .expected = error.TypeMismatch },
+        .{ .input = "{\"names\":[1]}", .expected = error.TypeMismatch },
+        .{ .input = "{\"names\":[\"a\",]}", .expected = error.UnexpectedToken },
+        .{ .input = "{\"names\":[,\"a\"]}", .expected = error.TypeMismatch },
+        .{ .input = "{\"names\":[\"a\" \"b\"]}", .expected = error.UnexpectedToken },
+        .{ .input = "{\"names\":[\"a\"}", .expected = error.UnexpectedToken },
+        .{ .input = "{\"names\":[\"a\"", .expected = error.UnexpectedEnd },
+        .{ .input = "{\"names\":[\"a]}", .expected = error.UnexpectedEnd },
+        .{ .input = "{\"names\":[\"\\", .expected = error.UnexpectedEnd },
+        .{ .input = "{\"names\":[],\"tags\":[{}]}", .expected = error.MissingField },
+        .{ .input = "{\"names\":[],\"tags\":[{\"name\":\"a\",\"x\":1}]}", .expected = error.UnknownField },
+        .{ .input = "{\"names\":[],\"sizes\":[65536]}", .expected = error.Overflow },
+        .{ .input = "{\"names\":[],\"corners\":[{\"x\":1}]}", .expected = error.ArrayLengthMismatch },
+        .{ .input = "{\"names\":[],\"matrix\":[[true,true],[true]]}", .expected = error.ArrayLengthMismatch },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.input});
+        try testing.expectError(case.expected, parse(Tree, case.input, &buffer));
+    }
+}
+
+test "json: any supported type can be the whole document" {
+    var buffer: [128]u8 = undefined;
+    var out: [128]u8 = undefined;
+    const tags: []const Tag = &.{ .{ .name = "a" }, .{ .name = "b", .weight = 2 } };
+    const text = try stringify([]const Tag, tags, &out);
+    try testing.expectEqualStrings("[{\"name\":\"a\",\"weight\":null},{\"name\":\"b\",\"weight\":2e0}]", text);
+    try testing.expectEqualDeep(tags, try parse([]const Tag, text, &buffer));
+    try testing.expectEqual(null, try parse(?u8, " null ", &.{}));
+    try testing.expectEqual(5, try parse(u8, "5", &.{}));
+    try testing.expectError(error.TrailingData, parse([]const u16, "[1]]", &buffer));
+}
+
+test "json: tagged unions" {
+    const Step = union(enum) { move: struct { x: i8, y: i8 = 0 }, label: []const u8, path: []const u8, stop };
+    const steps: []const Step = &.{ .{ .move = .{ .x = 1 } }, .{ .label = "l" }, .stop };
+    var out: [128]u8 = undefined;
+    var buffer: [256]u8 = undefined;
+    const text = try stringify([]const Step, steps, &out);
+    try testing.expectEqualStrings("[{\"move\":{\"x\":1,\"y\":0}},{\"label\":\"l\"},{\"stop\":{}}]", text);
+    try testing.expectEqualDeep(steps, try parse([]const Step, text, &buffer));
+    // The form is the one that the standard library uses.
+    const std_steps = try std.json.parseFromSlice([]const Step, testing.allocator, text, .{});
+    defer std_steps.deinit();
+    try testing.expectEqualDeep(steps, std_steps.value);
+
+    const Case = struct { input: []const u8, expected: ParseError };
+    for ([_]Case{
+        .{ .input = "{}", .expected = error.MissingField },
+        .{ .input = "\"stop\"", .expected = error.TypeMismatch },
+        .{ .input = "{\"halt\":{}}", .expected = error.UnknownField },
+        .{ .input = "{\"stop\":null}", .expected = error.TypeMismatch },
+        .{ .input = "{\"stop\":{\"a\":1}}", .expected = error.UnknownField },
+        .{ .input = "{\"stop\":{},\"label\":\"l\"}", .expected = error.UnexpectedToken },
+        .{ .input = "{\"stop\":{}", .expected = error.UnexpectedEnd },
+    }) |case| try testing.expectError(case.expected, parse(Step, case.input, &buffer));
+}
+
+test "json: mutated documents never crash, and accepted ones round trip" {
+    const Step = union(enum) { go: Inner, stop };
+    const Document = struct { tree: Tree, steps: []const Step, sample: ?Sample = null };
+    const document =
+        \\{"tree":{"names":["a","b\u00e9"],"tags":[{"name":"x","weight":1.5}],"sizes":[1,2],"grid":[[],[1]]},
+    ++
+        \\"steps":[{"go":{"x":1}},{"stop":{}}],"sample":{"id":1,"name":"n","inner":{"x":-2},"note":null}}
+    ;
+    const alphabet = "{}[]\",:\\0129-.eEnulltrue \xff";
+    var random: std.Random.DefaultPrng = .init(1);
+    const r = random.random();
+    var accepted: usize = 0;
+    for (0..20_000) |_| {
+        var input = document.*;
+        for (0..r.intRangeAtMost(usize, 0, 3)) |_| {
+            input[r.uintLessThan(usize, input.len)] = alphabet[r.uintLessThan(usize, alphabet.len)];
+        }
+        var buffer: [1024]u8 = undefined;
+        const value = parse(Document, &input, buffer[0..r.uintAtMost(usize, buffer.len)]) catch continue;
+        accepted += 1;
+        var first: [1024]u8 = undefined;
+        var second: [1024]u8 = undefined;
+        var again: [1024]u8 = undefined;
+        const text = try stringify(Document, value, &first);
+        const reparsed = try parse(Document, text, &again);
+        try testing.expectEqualStrings(text, try stringify(Document, reparsed, &second));
+    }
+    try testing.expect(accepted > 100);
 }

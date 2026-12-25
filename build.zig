@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "punch", .module = punch }},
     }) });
 
-    const test_step = b.step("test", "Run the unit tests and the quickstart");
+    const test_step = b.step("test", "Run the tests and the quickstart, and check wasm32-freestanding");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(quickstart_tests).step);
 
@@ -36,4 +36,5 @@ pub fn build(b: *std.Build) void {
     wasm.entry = .disabled;
     wasm.rdynamic = true;
     b.step("check-wasm", "Compile every module for wasm32-freestanding").dependOn(&wasm.step);
+    test_step.dependOn(&wasm.step);
 }
