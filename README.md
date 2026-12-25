@@ -149,6 +149,11 @@ test "http" {
 
 - `parseQuery`, `formatQuery`, `parseForm`, and `formatForm` do the same without
   a route. Queries and forms are as strict as JSON, but an absent slice is empty.
+- `parseQueryWith` takes `QueryOptions`, which are off by default.
+  `.ignore_unknown = true` skips names that are not fields, such as the ones that
+  trackers and OAuth servers add. `.empty_is_null = true` reads `?kind=` as null
+  when `kind` is optional. Without it that is an empty string, or an error if the
+  field is not a string.
 - To stream a large upload, use `boundaryOf` and `Part.parseHeaders` on the
   pieces that you read.
 - Nothing here opens a connection or uses the HTTP code of the standard library.

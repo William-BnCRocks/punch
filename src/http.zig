@@ -19,7 +19,7 @@
 //! are errors, and so are missing and repeated ones, except that an absent
 //! slice is empty. A nested struct has names like `outer.inner` in a query and
 //! is a JSON part in a form. Other types, such as slices of structs, have JSON
-//! values.
+//! values. `QueryOptions` relaxes some of this for queries.
 //!
 //! This module describes requests and does not open connections.
 
@@ -108,23 +108,60 @@ const UnwritableError = json.StringifyError || error{NotRepresentable};
 
 pub const FormatQueryError = UnwritableError || error{QueryTooLong};
 
+/// What `parseQueryWith` accepts beyond the strict rules of `parseQuery`.
+pub const QueryOptions = struct {
+    /// Skips every name that is not a field, including one that is too long or
+    /// badly encoded to be a field. The value of a skipped name is not checked
+    /// and does not count towards `MAX_VALUES`.
+    ignore_unknown: bool = false,
+    /// Reads an empty value, as in `kind=` or just `kind`, as null when the
+    /// field is optional, even if its default is something else. An optional
+    /// slice is null when its only value is empty.
+    ///
+    /// Fields that are not optional are read as before: `[]const u8` is the
+    /// empty string, and a number, bool, or enum is `error.InvalidValue`, with
+    /// or without a default. A field of a nested struct goes by its own type,
+    /// and an optional struct is still present when only empty values are given.
+    empty_is_null: bool = false,
+};
+
 /// Decodes a URL query, without the question mark. An
 /// `application/x-www-form-urlencoded` body has the same syntax. Strings and
 /// slices are stored in `buffer`.
+///
+/// An empty value is the empty string for `[]const u8` and `?[]const u8`, and
+/// `error.InvalidValue` for a number, bool, or enum, optional or not.
 pub fn parseQuery(comptime T: type, query: []const u8, buffer: []u8) QueryError!T {
+    return parseQueryWith(T, query, buffer, .{});
+}
+
+/// Like `parseQuery`, for a query that others add names to, or that a browser
+/// makes from a form with empty inputs.
+pub fn parseQueryWith(
+    comptime T: type,
+    query: []const u8,
+    buffer: []u8,
+    options: QueryOptions,
+) QueryError!T {
     if (query.len > MAX_QUERY_BYTES) return error.QueryTooLong;
     const Values = fields.Values(T, .query);
-    var values: Values = .{};
+    var values: Values = .{ .empty_is_null = options.empty_is_null };
     var pairs = std.mem.splitScalar(u8, query, '&');
     while (pairs.next()) |pair| {
         if (pair.len == 0) continue;
         const name_len = std.mem.findScalar(u8, pair, '=') orelse pair.len;
         var name_buffer: [fields.MAX_NAME_BYTES]u8 = undefined;
-        const name = percent.decode(pair[0..name_len], &name_buffer, .space) catch |err| return switch (err) {
-            error.InvalidEncoding => error.InvalidValue,
-            error.NoSpaceLeft => error.UnknownField,
+        const name = percent.decode(pair[0..name_len], &name_buffer, .space) catch |err| {
+            if (options.ignore_unknown) continue;
+            return switch (err) {
+                error.InvalidEncoding => error.InvalidValue,
+                error.NoSpaceLeft => error.UnknownField,
+            };
         };
-        const leaf = Values.find(name) orelse return error.UnknownField;
+        const leaf = Values.find(name) orelse {
+            if (options.ignore_unknown) continue;
+            return error.UnknownField;
+        };
         try values.add(leaf, .{ .text = pair[@min(name_len + 1, pair.len)..] });
     }
     var storage: Storage = .{ .buffer = buffer };
@@ -355,8 +392,13 @@ pub fn Route(comptime definition: Definition) type {
         /// Decodes the query of a request target. A target without one has no
         /// values, which is an error when `Query` has a required field.
         pub fn parseQuery(target: []const u8, buffer: []u8) QueryError!Query {
-            const start = std.mem.findScalar(u8, target, '?') orelse return http.parseQuery(Query, "", buffer);
-            return http.parseQuery(Query, target[start + 1 ..], buffer);
+            return @This().parseQueryWith(target, buffer, .{});
+        }
+
+        /// Like `parseQuery`, but accepts what `options` allows.
+        pub fn parseQueryWith(target: []const u8, buffer: []u8, options: QueryOptions) QueryError!Query {
+            const start = std.mem.findScalar(u8, target, '?') orelse return http.parseQueryWith(Query, "", buffer, options);
+            return http.parseQueryWith(Query, target[start + 1 ..], buffer, options);
         }
 
         /// Writes the path and the query, if it is not empty.
@@ -759,6 +801,150 @@ test "http: parseQuery takes forms, defaults, and bad input" {
     }
     const long_name: [fields.MAX_NAME_BYTES + 1]u8 = @splat('n');
     try testing.expectError(error.UnknownField, parseQuery(Search, &long_name, &buffer));
+}
+
+const Kind = enum { photo, video };
+const Filter = struct {
+    q: []const u8 = "none",
+    kind: ?Kind = null,
+    page: ?u32 = null,
+    name: ?[]const u8 = null,
+};
+
+test "http: queries are strict by default" {
+    var buffer: [64]u8 = undefined;
+    const Case = struct { query: []const u8, expected: QueryError };
+    for ([_]Case{
+        .{ .query = "kind=photo&utm_source=mail", .expected = error.UnknownField },
+        .{ .query = "utm_source", .expected = error.UnknownField },
+        .{ .query = "%zz=a", .expected = error.InvalidValue },
+        .{ .query = "kind=", .expected = error.InvalidValue },
+        .{ .query = "kind=&page=2", .expected = error.InvalidValue },
+        .{ .query = "page=", .expected = error.InvalidValue },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.query});
+        try testing.expectError(case.expected, parseQuery(Filter, case.query, &buffer));
+        try testing.expectError(case.expected, parseQueryWith(Filter, case.query, &buffer, .{}));
+    }
+    const empty: Filter = .{ .q = "", .name = "" };
+    try testing.expectEqualDeep(empty, try parseQuery(Filter, "q=&name=", &buffer));
+    try testing.expectEqualDeep(empty, try parseQueryWith(Filter, "q=&name=", &buffer, .{}));
+}
+
+test "http: ignore_unknown skips other names and checks the known ones" {
+    const options: QueryOptions = .{ .ignore_unknown = true };
+    var buffer: [64]u8 = undefined;
+    const long_name: [fields.MAX_NAME_BYTES + 1]u8 = @splat('n');
+    for ([_][]const u8{
+        "kind=photo&page=2",
+        "utm_source=mail&kind=photo&utm_source=web&page=2&utm_medium",
+        "%6bind=photo&page=2&Kind=video&kind.x=1",
+        "kind=photo&page=2&=1&other=%zz&%zz=a&%",
+        "kind=photo&page=2&" ++ long_name ++ "=1",
+    }) |query| {
+        errdefer std.debug.print("{s}\n", .{query});
+        try testing.expectEqualDeep(Filter{ .kind = .photo, .page = 2 }, try parseQueryWith(Filter, query, &buffer, options));
+    }
+    try testing.expectEqualDeep(Filter{}, try parseQueryWith(Filter, "a=1&b=2", &.{}, options));
+
+    // Skipped values take no room.
+    const many: [MAX_VALUES + 1][3]u8 = @splat("&x=".*);
+    const crowded = "page=2" ++ comptime std.mem.asBytes(&many);
+    try testing.expectEqualDeep(Filter{ .page = 2 }, try parseQueryWith(Filter, crowded, &.{}, options));
+
+    const long: [MAX_QUERY_BYTES + 1]u8 = @splat('a');
+    const Case = struct { query: []const u8, expected: QueryError };
+    for ([_]Case{
+        .{ .query = "a=1&kind=other", .expected = error.InvalidValue },
+        .{ .query = "a=1&kind=", .expected = error.InvalidValue },
+        .{ .query = "a=1&q=%zz", .expected = error.InvalidValue },
+        .{ .query = "a=1&page=4294967296", .expected = error.Overflow },
+        .{ .query = "page=1&a=1&page=2", .expected = error.DuplicateField },
+        .{ .query = &long, .expected = error.QueryTooLong },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.query});
+        try testing.expectError(case.expected, parseQueryWith(Filter, case.query, &buffer, options));
+    }
+    try testing.expectError(error.MissingField, parseQueryWith(Search, "a=1", &buffer, options));
+}
+
+test "http: empty_is_null reads empty values of optional fields as null" {
+    const options: QueryOptions = .{ .empty_is_null = true };
+    var buffer: [64]u8 = undefined;
+    const Case = struct { query: []const u8, expected: Filter };
+    for ([_]Case{
+        .{ .query = "kind=", .expected = .{} },
+        .{ .query = "kind", .expected = .{} },
+        .{ .query = "kind=&page=2", .expected = .{ .page = 2 } },
+        .{ .query = "page=&kind=video", .expected = .{ .kind = .video } },
+        .{ .query = "kind=&page=&name=", .expected = .{} },
+        .{ .query = "name=a&kind=", .expected = .{ .name = "a" } },
+        // A string that is not optional is empty, and not its default.
+        .{ .query = "q=", .expected = .{ .q = "" } },
+        .{ .query = "q=&name=", .expected = .{ .q = "" } },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.query});
+        try testing.expectEqualDeep(case.expected, try parseQueryWith(Filter, case.query, &buffer, options));
+    }
+    for ([_]struct { []const u8, QueryError }{
+        .{ "kind=&other=", error.UnknownField },
+        .{ "kind=&kind=", error.DuplicateField },
+        .{ "kind=&kind=photo", error.DuplicateField },
+        .{ "kind=+", error.InvalidValue },
+        .{ "page=x", error.InvalidValue },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try testing.expectError(case[1], parseQueryWith(Filter, case[0], &buffer, options));
+    }
+}
+
+test "http: empty_is_null goes by the type of the field" {
+    const options: QueryOptions = .{ .empty_is_null = true };
+    const Mixed = struct {
+        port: ?u16 = 80,
+        page: u32 = 1,
+        exact: bool = false,
+        tag: []const []const u8 = &.{},
+        days: ?[]const u5 = null,
+        point: ?struct { x: i8 = 0, y: ?i8 = 3 } = null,
+        json: ?[2]u8 = null,
+    };
+    var buffer: [64]u8 = undefined;
+    const Case = struct { query: []const u8, expected: Mixed };
+    for ([_]Case{
+        .{ .query = "", .expected = .{} },
+        .{ .query = "port=", .expected = .{ .port = null } },
+        .{ .query = "tag=", .expected = .{ .tag = &.{""} } },
+        .{ .query = "days=&json=", .expected = .{} },
+        .{ .query = "days=1&days=2", .expected = .{ .days = &.{ 1, 2 } } },
+        .{ .query = "point.y=", .expected = .{ .point = .{ .y = null } } },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.query});
+        try testing.expectEqualDeep(case.expected, try parseQueryWith(Mixed, case.query, &buffer, options));
+    }
+    for ([_][]const u8{ "page=", "exact=", "point.x=", "days=&days=1", "days=1&days=" }) |query| {
+        errdefer std.debug.print("{s}\n", .{query});
+        try testing.expectError(error.InvalidValue, parseQueryWith(Mixed, query, &buffer, options));
+    }
+}
+
+test "http: a route takes query options" {
+    const Callback = Route(.{
+        .method = .GET,
+        .path = "/callback",
+        .Query = struct { code: []const u8, kind: ?Kind = null },
+    });
+    var buffer: [64]u8 = undefined;
+    const options: QueryOptions = .{ .ignore_unknown = true, .empty_is_null = true };
+    const target = "/callback?code=a%20b&scope=x&kind=&iss=y";
+    const query = try Callback.parseQueryWith(target, &buffer, options);
+    try testing.expectEqualDeep(Callback.Query{ .code = "a b" }, query);
+    try testing.expectError(error.UnknownField, Callback.parseQuery(target, &buffer));
+    try testing.expectError(error.UnknownField, Callback.parseQueryWith(target, &buffer, .{ .empty_is_null = true }));
+    try testing.expectError(error.InvalidValue, Callback.parseQueryWith(target, &buffer, .{ .ignore_unknown = true }));
+    for ([_][]const u8{ "/callback", "/callback?", "/callback?scope=x" }) |bare| {
+        try testing.expectError(error.MissingField, Callback.parseQueryWith(bare, &buffer, options));
+    }
 }
 
 test "http: values that a query cannot express are errors" {

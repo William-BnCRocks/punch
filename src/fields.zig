@@ -173,6 +173,9 @@ pub fn Values(comptime T: type, comptime style: Style) type {
 
         given: [MAX_VALUES]Given = undefined,
         len: usize = 0,
+        /// Makes an optional field null, whatever its default, when its only
+        /// value is empty.
+        empty_is_null: bool = false,
         missing: ?usize = null,
         /// The field that an error of `finish` is about.
         failed: usize = 0,
@@ -275,6 +278,11 @@ pub fn Values(comptime T: type, comptime style: Style) type {
                 return blank;
             }
             const given = self.given[0..self.len];
+            if (comptime isOptional(Field)) {
+                if (self.empty_is_null and total == 1) {
+                    for (given) |entry| if (entry.leaf == leaf and entry.value.text.len == 0) return null;
+                }
+            }
             if (comptime isList(Wanted)) {
                 const Item = @typeInfo(Wanted).pointer.child;
                 const items = try storage.items(Item, total);
